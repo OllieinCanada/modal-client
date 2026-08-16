@@ -99,6 +99,24 @@ async def _raise_on_block_response_error(response) -> None:
     raise ExecutionError(f"Request failed with status {response.status} {response.reason}: {body}")
 
 
+def _expected_download_block_length(total_length: int, block_index: int) -> int:
+    remaining = total_length - block_index * BLOCK_SIZE
+    if remaining <= 0:
+        raise ExecutionError(f"Volume download returned unexpected block {block_index}")
+    return min(BLOCK_SIZE, remaining)
+
+
+def _validate_download_block_length(block_index: int, received: int, expected: int) -> None:
+    if received != expected:
+        raise ExecutionError(f"Volume download block {block_index} received {received} bytes; expected {expected}")
+
+
+def _validate_download_block_count(total_length: int, block_count: int) -> None:
+    expected = (total_length + BLOCK_SIZE - 1) // BLOCK_SIZE
+    if block_count != expected:
+        raise ExecutionError(f"Volume download returned {block_count} block URLs; expected {expected}")
+
+
 def _validate_volume_version(
     requested_version: int,
     actual_version: int,
@@ -861,15 +879,22 @@ class _Volume(_Object, type_prefix="vo"):
         except modal.exception.NotFoundError as exc:
             raise FileNotFoundError(exc.args[0])
 
+        _validate_download_block_count(response.len, len(response.get_urls))
+
         @retry(n_attempts=5, base_delay=0.1, attempt_timeout=None)
-        async def read_block(block_url: str) -> bytes:
+        async def read_block(block: tuple[int, str]) -> bytes:
+            block_index, block_url = block
             async with ClientSessionRegistry.get_session().get(block_url) as get_response:
                 await _raise_on_block_response_error(get_response)
-                return await get_response.content.read()
+                data = await get_response.content.read()
 
-        async def iter_urls() -> AsyncGenerator[str]:
-            for url in response.get_urls:
-                yield url
+            expected = _expected_download_block_length(response.len, block_index)
+            _validate_download_block_length(block_index, len(data), expected)
+            return data
+
+        async def iter_urls() -> AsyncGenerator[tuple[int, str], None]:
+            for block_index, url in enumerate(response.get_urls):
+                yield block_index, url
 
         # TODO(dflemstr): Reasonable default? Make configurable?
         prefetch_num_blocks = multiprocessing.cpu_count()
@@ -923,6 +948,8 @@ class _Volume(_Object, type_prefix="vo"):
             except modal.exception.NotFoundError as exc:
                 raise FileNotFoundError(exc.args[0])
 
+        _validate_download_block_count(response.len, len(response.get_urls))
+
         if download_semaphore is None:
             download_semaphore = asyncio.Semaphore(concurrency)
 
@@ -932,6 +959,7 @@ class _Volume(_Object, type_prefix="vo"):
         @retry(n_attempts=5, base_delay=0.1, attempt_timeout=None)
         async def download_block(idx, url) -> int:
             block_start_pos = start_pos + idx * BLOCK_SIZE
+            expected_num_bytes = _expected_download_block_length(response.len, idx)
             num_bytes_written = 0
 
             async with download_semaphore, ClientSessionRegistry.get_session().get(url) as get_response:
@@ -947,15 +975,15 @@ class _Volume(_Object, type_prefix="vo"):
                             n = fileobj.write(chunk)
 
                         num_chunk_bytes_written += n
-                        progress_cb(advance=n)
-
                     num_bytes_written += len(chunk)
 
+            _validate_download_block_length(idx, num_bytes_written, expected_num_bytes)
+            progress_cb(advance=num_bytes_written)
             return num_bytes_written
 
         coros = [download_block(idx, url) for idx, url in enumerate(response.get_urls)]
 
-        total_size = sum(await asyncio.gather(*coros))
+        total_size = sum(await TaskContext.gather(*coros))
         fileobj.seek(start_pos + total_size)
 
         return total_size

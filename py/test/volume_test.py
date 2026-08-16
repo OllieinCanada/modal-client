@@ -967,6 +967,56 @@ async def test_volume_read_file_http_503_error(monkeypatch, servicer, client, ve
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", VERSIONS)
+async def test_volume_read_file_rejects_short_block(monkeypatch, servicer, client, version):
+    monkeypatch.setattr(modal.volume, "retry", lambda *args, **kwargs: lambda f: f)
+    servicer.blocks["short-block"] = b"abc"
+
+    with servicer.intercept() as ctx:
+        url = f"{servicer.blob_host}/block/test-get-request:v2:short-block:0:3"
+        response = api_pb2.VolumeGetFile2Response(get_urls=[url], size=4, start=0, len=4)
+        ctx.add_response("VolumeGetFile2", response)
+
+        async with modal.Volume.ephemeral(client=client, version=version) as vol:
+            with pytest.raises(ExecutionError, match="received 3 bytes; expected 4"):
+                async for _ in vol.read_file.aio("foo.bin"):
+                    ...
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_volume_read_file_rejects_missing_block_url(monkeypatch, servicer, client, version):
+    monkeypatch.setattr(modal.volume, "BLOCK_SIZE", 4)
+    servicer.blocks["complete-block"] = b"abcd"
+
+    with servicer.intercept() as ctx:
+        url = f"{servicer.blob_host}/block/test-get-request:v2:complete-block:0:4"
+        response = api_pb2.VolumeGetFile2Response(get_urls=[url], size=5, start=0, len=5)
+        ctx.add_response("VolumeGetFile2", response)
+
+        async with modal.Volume.ephemeral(client=client, version=version) as vol:
+            with pytest.raises(ExecutionError, match="returned 1 block URLs; expected 2"):
+                async for _ in vol.read_file.aio("foo.bin"):
+                    ...
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_volume_read_file_into_fileobj_rejects_short_block(monkeypatch, servicer, client, version):
+    monkeypatch.setattr(modal.volume, "retry", lambda *args, **kwargs: lambda f: f)
+    servicer.blocks["short-block"] = b"abc"
+
+    with servicer.intercept() as ctx:
+        url = f"{servicer.blob_host}/block/test-get-request:v2:short-block:0:3"
+        response = api_pb2.VolumeGetFile2Response(get_urls=[url], size=4, start=0, len=4)
+        ctx.add_response("VolumeGetFile2", response)
+
+        async with modal.Volume.ephemeral(client=client, version=version) as vol:
+            with pytest.raises(ExecutionError, match="received 3 bytes; expected 4"):
+                await vol.read_file_into_fileobj.aio("foo.bin", io.BytesIO())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", VERSIONS)
 async def test_volume_read_file_into_fileobj_http_404_error(monkeypatch, servicer, client, version):
     # Disable retries during test run
     monkeypatch.setattr(modal.volume, "retry", lambda *args, **kwargs: lambda f: f)
