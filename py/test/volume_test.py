@@ -1,5 +1,6 @@
 # Copyright Modal Labs 2023
 import asyncio
+import hashlib
 import io
 import os
 import platform
@@ -351,6 +352,72 @@ async def test_volume_get(client, tmp_path, version, file_contents_size):
     with pytest.raises(FileNotFoundError):
         async for _ in vol.read_file.aio("/abc/def/i-dont-exist-at-all"):  # TODO(elias): deprecate .aio syntax optional
             ...
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("download_method", ["read_file", "read_file_into_fileobj"])
+@pytest.mark.parametrize(
+    ("response_len", "block_lengths"),
+    [
+        (BLOCK_SIZE + 1, [3, 1]),
+        (100, [99]),
+        (99, [100]),
+    ],
+    ids=["short-intermediate-block", "short-final-block", "long-final-block"],
+)
+async def test_volume_download_rejects_mismatched_block_size(
+    monkeypatch, servicer, client, blob_server, download_method, response_len, block_lengths
+):
+    # Disable retries during the test run.
+    monkeypatch.setattr(modal.volume, "retry", lambda *args, **kwargs: lambda f: f)
+
+    blob_host, _, blocks, _ = blob_server
+    block_data = b"x" * 100
+    block_hash = hashlib.sha256(block_data).hexdigest()
+    blocks[block_hash] = block_data
+    urls = [f"{blob_host}/block/test-get-request:v2:{block_hash}:0:{length}" for length in block_lengths]
+
+    async with modal.Volume.ephemeral(client=client, version=api_pb2.VOLUME_FS_VERSION_V2) as vol:
+        with servicer.intercept() as ctx:
+            response = api_pb2.VolumeGetFile2Response(
+                get_urls=urls,
+                size=response_len,
+                start=0,
+                len=response_len,
+            )
+            ctx.add_response("VolumeGetFile2", response)
+
+            with pytest.raises(ExecutionError, match="Volume download block.*expected.*bytes"):
+                if download_method == "read_file":
+                    async for _ in vol.read_file.aio("foo.bin"):
+                        ...
+                else:
+                    await vol.read_file_into_fileobj.aio("foo.bin", io.BytesIO())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("download_method", ["read_file", "read_file_into_fileobj"])
+async def test_volume_download_rejects_wrong_block_count(monkeypatch, servicer, client, blob_server, download_method):
+    monkeypatch.setattr(modal.volume, "retry", lambda *args, **kwargs: lambda f: f)
+
+    blob_host, _, _, _ = blob_server
+    response = api_pb2.VolumeGetFile2Response(
+        get_urls=[f"{blob_host}/unused"],
+        size=BLOCK_SIZE + 1,
+        start=0,
+        len=BLOCK_SIZE + 1,
+    )
+
+    async with modal.Volume.ephemeral(client=client, version=api_pb2.VOLUME_FS_VERSION_V2) as vol:
+        with servicer.intercept() as ctx:
+            ctx.add_response("VolumeGetFile2", response)
+
+            with pytest.raises(ExecutionError, match="expected 2 block URLs.*received 1"):
+                if download_method == "read_file":
+                    async for _ in vol.read_file.aio("foo.bin"):
+                        ...
+                else:
+                    await vol.read_file_into_fileobj.aio("foo.bin", io.BytesIO())
 
 
 @pytest.mark.asyncio

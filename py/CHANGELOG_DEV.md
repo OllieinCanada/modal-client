@@ -6,6 +6,7 @@
 - Added support for setting the default member Role when creating Restricted Environments through the Python SDK and CLI.
 - The `modal` CLI now accepts a global `--profile` option for simpler ad hoc profile selection.
 - Fixed gRPC channels attempting to reuse connections whose underlying transport is closing.
+- Volume downloads now reject incomplete or oversized HTTP blocks instead of silently producing corrupted files.
 - `modal environment roles list --exclude-default` and
   `Environment.roles.list(exclude_default=True)` list only users and service users who have been
   directly assigned a role for the Environment.
